@@ -1,0 +1,20 @@
+{
+  "name": "servicehub-plus-api",
+  "version": "0.4.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "start": "node --env-file-if-exists=.env server/index.js",
+    "test": "node --test tests/*.test.js",
+    "review": "node --env-file-if-exists=.env server/review.js",
+    "businesses": "node --env-file-if-exists=.env server/businesses.js",
+    "build": "node build.js"
+  },
+  "dependencies": {
+    "google-auth-library": "^10.9.1",
+    "pg": "8.23.1"
+  }
+}

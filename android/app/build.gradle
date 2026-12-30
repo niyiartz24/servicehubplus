@@ -1,0 +1,18 @@
+plugins { id 'com.android.application' }
+android {
+    namespace 'com.synthaxlab.servicehubplus'
+    compileSdk 35
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    buildToolsVersion "35.0.0"
+    defaultConfig {
+        applicationId 'com.synthaxlab.servicehubplus.pilot'
+        minSdk 26
+        targetSdk 35
+        versionCode 6
+        versionName '0.4.0'
+    }
+}
+dependencies { implementation 'com.google.firebase:firebase-messaging:24.1.0' }

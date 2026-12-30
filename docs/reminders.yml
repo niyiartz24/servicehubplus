@@ -1,0 +1,20 @@
+name: ServiceHub reminder scan
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 7,15 * * *'
+permissions: {}
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Scan active businesses
+        env:
+          REMINDER_JOB_KEY: ${{ secrets.REMINDER_JOB_KEY }}
+        run: |
+          test "${#REMINDER_JOB_KEY}" -ge 32
+          curl --fail --silent --show-error --retry 1 --max-time 125 \
+            -H "Authorization: Bearer $REMINDER_JOB_KEY" \
+            -H "Content-Type: application/json" -d '{}' \
+            https://servicehub-plus-free.onrender.com/jobs/reminders
