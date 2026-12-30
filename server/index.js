@@ -262,7 +262,11 @@ export async function app({
     check(req.url === '/action', 'Unknown route', 404)
     check(typeof op === 'string' && op === op.trim(), 'Invalid action')
     if (live) {
-      check(input.paymentUI === 501, 'Update ServiceHub+ to v0.5.1 or open the current web app.', 426)
+      check(
+        input.paymentUI === 501,
+        'Update ServiceHub+ to v0.5.1 or open the current web app.',
+        426,
+      )
       check(
         !['transfer', 'confirm', 'reject', 'settle'].includes(op),
         'Direct bank review and settlement requests are unavailable for live checkout.',
@@ -399,6 +403,17 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     process.env.RENDER !== 'true' &&
     (process.env.HOST || '127.0.0.1') === '127.0.0.1' &&
     !process.env.DATABASE_URL
+  if (process.env.ACCOUNT_IMPORT === 'inventory' && paymentConfig().mode === 'test') {
+    const { runImport, safeFailure } = await import('./migrate-accounts.js')
+    try {
+      console.log(
+        'ServiceHub inventory',
+        JSON.stringify(await runImport(process.env.DATABASE_URL, null, 'inventory')),
+      )
+    } catch (e) {
+      console.warn('ServiceHub inventory stopped', safeFailure(e))
+    }
+  }
   const { server } = await app({
     databaseUrl: process.env.DATABASE_URL,
     adminEmail: process.env.SUPER_ADMIN_EMAIL,

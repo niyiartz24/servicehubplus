@@ -11,17 +11,8 @@ export async function database(file, databaseUrl, namespace = 'servicehub') {
   const ctx = new AsyncLocalStorage()
   let pool, local
   if (postgres) {
-    const u = new URL(databaseUrl)
-    if (!['postgres:', 'postgresql:'].includes(u.protocol))
-      throw Error('Expected PostgreSQL connection string')
-    const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname)
-    if (!loopback) {
-      u.searchParams.set('sslmode', 'verify-full')
-      for (const key of ['sslcert', 'sslkey', 'sslrootcert', 'ssl', 'uselibpqcompat', 'options'])
-        u.searchParams.delete(key)
-    }
     pool = new pg.Pool({
-      connectionString: u.toString(),
+      connectionString: connectionString(databaseUrl),
       max: 4,
       idleTimeoutMillis: 10000,
       connectionTimeoutMillis: 15000,
@@ -87,7 +78,37 @@ export async function database(file, databaseUrl, namespace = 'servicehub') {
   const get = (sql, ...args) => query('get', sql, args)
   const all = (sql, ...args) => query('all', sql, args)
   const exec = (sql, ...args) => query('run', sql, args)
-  const ddl = `
+  try {
+    if (postgres) {
+      await transaction(async () => {
+        const c = ctx.getStore()
+        await c.query('SELECT pg_advisory_xact_lock(127919856)')
+        await c.query('CREATE SCHEMA IF NOT EXISTS ' + namespace)
+        await c.query('SET LOCAL search_path TO ' + namespace + ', pg_catalog')
+        await c.query(ddl)
+      })
+    } else local.exec(ddl)
+  } catch (e) {
+    await close()
+    throw e
+  }
+  return { postgres, close, transaction, get, all, exec, lock: postgres ? ' FOR UPDATE' : '' }
+}
+
+export function connectionString(databaseUrl) {
+  const u = new URL(databaseUrl)
+  if (!['postgres:', 'postgresql:'].includes(u.protocol))
+    throw Error('Expected PostgreSQL connection string')
+  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname)
+  if (!loopback) {
+    u.searchParams.set('sslmode', 'verify-full')
+    for (const key of ['sslcert', 'sslkey', 'sslrootcert', 'ssl', 'uselibpqcompat', 'options'])
+      u.searchParams.delete(key)
+  }
+  return u.toString()
+}
+
+export const ddl = `
  CREATE TABLE IF NOT EXISTS accounts(uid TEXT PRIMARY KEY,email TEXT UNIQUE NOT NULL,salt TEXT NOT NULL,pwd TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS businesses(bid TEXT PRIMARY KEY,body TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS members(bid TEXT REFERENCES businesses,uid TEXT REFERENCES accounts,role TEXT NOT NULL CHECK(role IN ('owner','client')),clientid TEXT,PRIMARY KEY(bid,uid), UNIQUE(bid,clientid));
@@ -112,19 +133,3 @@ export async function database(file, databaseUrl, namespace = 'servicehub') {
  CREATE INDEX IF NOT EXISTS phones_by_uid ON phones(uid);
  CREATE INDEX IF NOT EXISTS members_by_uid ON members(uid);
  CREATE INDEX IF NOT EXISTS sessions_by_expiry ON sessions(expires);`
-  try {
-    if (postgres) {
-      await transaction(async () => {
-        const c = ctx.getStore()
-        await c.query('SELECT pg_advisory_xact_lock(127919856)')
-        await c.query('CREATE SCHEMA IF NOT EXISTS ' + namespace)
-        await c.query('SET LOCAL search_path TO ' + namespace + ', pg_catalog')
-        await c.query(ddl)
-      })
-    } else local.exec(ddl)
-  } catch (e) {
-    await close()
-    throw e
-  }
-  return { postgres, close, transaction, get, all, exec, lock: postgres ? ' FOR UPDATE' : '' }
-}
