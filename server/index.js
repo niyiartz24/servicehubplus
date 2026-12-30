@@ -10,6 +10,8 @@ import { pathToFileURL } from 'node:url'
 import { check, txt, email, stateFor, Problem } from '../shared/model.js'
 import { openStore, secret, id, digest } from './store.js'
 import { messages, mailer } from './mail.js'
+import { pinMode } from './payment-guard.js'
+import { paymentConfig } from './payment-config.js'
 import { gateway } from './paystack.js'
 const derive = promisify(scrypt)
 const passwordHash = async (p, s) =>
@@ -19,6 +21,9 @@ export async function app({
   namespace,
   file = 'servicehub.sqlite',
   key = '',
+  mode = 'test',
+  paused = true,
+  destinations = new Map(),
   http,
   limit = 20,
   deliver = null,
@@ -28,12 +33,19 @@ export async function app({
   cronKey = '',
 } = {}) {
   const store = await openStore(file, databaseUrl, namespace)
+  try {
+    await pinMode(store, mode)
+  } catch (error) {
+    await store.db.close()
+    throw error
+  }
+  const live = mode === 'live'
   const trusted = adminEmail ? email(adminEmail) : ''
   const proof = verification(store, deliver, trusted)
   const push = notifications(store, trusted, provider, proof)
   const management = platform(store)
   const initialStatus = (a) => (approvalRequired && !proof.isAdmin(a) ? 'Pending' : 'Active')
-  const pay = gateway(store, key, http)
+  const pay = gateway(store, key, http, { mode, paused, destinations })
   const mail = messages(store, deliver)
   const attempts = new Map()
   const authLimit = (ip) => {
@@ -50,13 +62,15 @@ export async function app({
     phone: { uid: a.uid, config: provider?.config || null },
     price: premiumPrice,
     active: bid,
-    gateway: pay.enabled,
+    gateway: !live && pay.enabled,
   })
   const view = async (a, bid) =>
     store.transaction(async () => {
       const { b, who, access } = await store.scope(a.uid, bid)
       return {
         state: stateFor(b, who),
+        paymentMode: mode,
+        checkoutEnabled: pay.available(bid),
         subscription: who.role === 'owner' ? access : null,
         subscribed: await mail.subscribed(a.uid, bid),
         emailAvailable: !!deliver,
@@ -81,6 +95,12 @@ export async function app({
     check(input && typeof input === 'object')
     const { bid, op, revision, p = {} } = input
     check(p && typeof p === 'object' && !Array.isArray(p))
+    if (live && ['/login', '/register', '/signup-code'].includes(req.url))
+      check(
+        input.paymentUI === 501,
+        'Update to ServiceHub+ v0.5.1 or sign in on the web for live payments.',
+        426,
+      )
     if (req.url === '/signup-code') {
       authLimit(req.socket.remoteAddress)
       const address = email(input.email)
@@ -223,7 +243,14 @@ export async function app({
       await store.transaction(async () => mail.set(a.uid, bid, p.enabled))
       return view(a, bid)
     }
-    if (req.url === '/state') return view(a, bid)
+    if (req.url === '/state') {
+      check(
+        !live || input.paymentUI === 501,
+        'Update ServiceHub+ to v0.5.1 or use the web portal for live payments.',
+        426,
+      )
+      return view(a, bid)
+    }
     if (req.url === '/verify') {
       const selected = (await view(a, bid)).state.payments.find(
         (r) => r.id === p.id && r.route === 'Wallet',
@@ -233,17 +260,50 @@ export async function app({
       return view(a, bid)
     }
     check(req.url === '/action', 'Unknown route', 404)
-    if (op === 'checkout') pay.ready()
+    check(typeof op === 'string' && op === op.trim(), 'Invalid action')
+    if (live) {
+      check(input.paymentUI === 501, 'Update ServiceHub+ to v0.5.1 or open the current web app.', 426)
+      check(
+        !['transfer', 'confirm', 'reject', 'settle'].includes(op),
+        'Direct bank review and settlement requests are unavailable for live checkout.',
+        403,
+      )
+      if (op === 'settings')
+        check(p.route === 'Wallet', 'Use Wallet for verified Paystack payments.', 409)
+      if (op === 'checkout') {
+        check(input.confirmLive === true, 'Confirm real payment in your invoice first.', 409)
+        check(await proof.verified(a.uid), 'Verify your email first.', 403)
+      }
+    }
+    if (op === 'checkout') pay.ready(bid)
     const { state, code, charge } = await store.transaction(async () =>
-      store.mutate(a, bid, txt(op, 'Action', 50), p, revision),
+      store.mutate(
+        a,
+        bid,
+        txt(op, 'Action', 50),
+        p,
+        revision,
+        live ? destinations.get(bid) || null : undefined,
+      ),
     )
     if (charge) return { ...(await view(a, bid)), url: await pay.start(charge) }
-    return { state, code }
+    return { state, code, paymentMode: mode, checkoutEnabled: pay.available(bid) }
   }
   let lastActivity = 0
   const server = createServer(async (req, res) => {
     res.setHeader('X-Content-Type-Options', 'nosniff')
     res.setHeader('Cache-Control', 'no-store')
+    if (req.method === 'GET' && req.url === '/payment-status') {
+      res.setHeader('Content-Type', 'application/json')
+      res.end(
+        JSON.stringify({
+          version: '0.5.1',
+          mode,
+          liveCheckout: live && !paused && pay.enabled && destinations.size > 0,
+        }),
+      )
+      return
+    }
     if (req.method === 'GET' && req.url === '/healthz') {
       res.setHeader('Content-Type', 'application/json')
       // Process health is independent of an idle database. Schema setup runs before listen.
@@ -346,7 +406,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     cronKey: process.env.REMINDER_JOB_KEY || '',
     approvalRequired: process.env.APPROVAL_MODE === 'manual',
     file: process.env.DB_FILE,
-    key: process.env.PAYSTACK_TEST_KEY,
+    ...paymentConfig(),
     deliver: localMail
       ? async (to, subject, body) => console.log('[LOCAL MAIL]', to, subject, body)
       : mailer({ key: process.env.RESEND_API_KEY, from: process.env.EMAIL_FROM }),
@@ -354,5 +414,5 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const host = process.env.HOST || '127.0.0.1',
     port = Number(process.env.PORT || 4780)
   process.once('SIGTERM', () => server.close())
-  server.listen(port, host, () => console.log('ServiceHub+ test API on ' + host + ' port ' + port))
+  server.listen(port, host, () => console.log('ServiceHub+ API on ' + host + ' port ' + port))
 }

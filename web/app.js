@@ -127,6 +127,7 @@ let server = hosted ? location.origin : '',
   busy = false,
   routeEnabled = false
 let db, saved
+let livePayments = false
 try {
   saved = JSON.parse(localStorage.getItem('shp.demo2'))
   if (!hosted) server = localStorage.getItem('shp.host') || ''
@@ -182,6 +183,11 @@ function go(v) {
   window.scrollTo(0, 0)
 }
 function apply(d) {
+  if (offline()) livePayments = false
+  if ('paymentMode' in d) {
+    livePayments = d.paymentMode === 'live'
+    routeEnabled = d.checkoutEnabled === true
+  }
   if ('subscription' in d) subscription = d.subscription
   data = d.state
   owner = data.role === 'owner'
@@ -200,6 +206,7 @@ function welcome() {
   bid = ''
   tab = 'Home'
   routeEnabled = false
+  livePayments = false
   mailOn = canMail = false
   closeSheet()
   document.body.classList.add('welcome')
@@ -209,7 +216,7 @@ function welcome() {
     location.protocol === 'https:' ||
     ['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname)
   $('page').innerHTML =
-    '<div class="hero"><span>ServiceHub+ · v0.4</span><strong>Your workspace</strong><div>Track projects, renewals and invoices in one place.</div></div>' +
+    '<div class="hero"><span>ServiceHub+ · v0.5.1</span><strong>Your workspace</strong><div>Track projects, renewals and invoices in one place.</div></div>' +
     (!secure
       ? notice('Open the secure HTTPS address for this service.')
       : !server
@@ -239,7 +246,9 @@ function welcome() {
       ? btn('phone:test', 'Test Android notification', 'soft') +
         btn('phone:later', 'Test in background · 1 min', 'link')
       : '') +
-    notice('Accounts and records are saved online after sign-in. Payment tools are in test mode.')
+    notice(
+      'Check the payment mode shown after sign-in. Only use Paystack checkout from an invoice you recognise.',
+    )
 }
 function demoStart() {
   if (pilot) return welcome()
@@ -266,7 +275,7 @@ async function request(path, p = {}) {
         'Content-Type': 'application/json',
         ...(token ? { Authorization: 'Bearer ' + token } : {}),
       },
-      body: JSON.stringify(p),
+      body: JSON.stringify({ ...p, paymentUI: 501 }),
       signal: controller.signal,
     })
     const x = await res.json()
@@ -335,7 +344,13 @@ async function session(d) {
 async function change(op, p = {}, dest = tab) {
   const d = offline()
     ? db.call(bid, op, p)
-    : await request('/action', { bid, revision: data.revision, op, p })
+    : await request('/action', {
+        bid,
+        revision: data.revision,
+        op,
+        p,
+        confirmLive: livePayments && op === 'checkout',
+      })
   apply(d)
   if (offline()) persist()
   go(dest)
@@ -354,11 +369,24 @@ async function change(op, p = {}, dest = tab) {
     const url = new URL(d.url)
     check(url.origin === 'https://checkout.paystack.com', 'Invalid checkout')
     return panel(
-      'Paystack test checkout',
-      notice('Use test details only. Come back to Payments to verify the result.') +
+      livePayments ? 'Pay with Paystack' : 'Paystack test checkout',
+      (livePayments
+        ? info(
+            ['Business', data.name],
+            ['Invoice', byId(data.invoices, p.id).code],
+            ['Amount', money(byId(data.invoices, p.id).amount)],
+          ) +
+          notice(
+            'This is a real charge. Complete payment once, then return to Payments to check the result. If already debited, check the status before retrying.',
+          )
+        : notice('Use test details only. Come back to Payments to verify the result.')) +
         '<a class="primary" href="' +
         esc(url.href) +
-        '" rel="noreferrer">Open test checkout</a>' +
+        '" rel="noreferrer noopener"' +
+        (hosted ? ' target="_blank"' : '') +
+        '>' +
+        (livePayments ? 'Continue to Paystack' : 'Open test checkout') +
+        '</a>' +
         btn('nav:Payments', 'Go to payments'),
     )
   }
@@ -453,7 +481,7 @@ function item(section, r) {
         dest,
         r.route === 'Bank' ? 'bank' : 'Payments',
         r.code + ' · ' + cn,
-        r.route + ' · ' + format(r.paidAt || r.at),
+        (livePayments ? 'Paystack' : r.route) + ' · ' + format(r.paidAt || r.at),
         amount(r.amount) + pill(r.status),
         'green',
       )
@@ -653,6 +681,36 @@ function homePage() {
 }
 function walletPage() {
   const w = data.wallet
+  if (livePayments)
+    return (
+      '<div class="titlebar"><h1>Payment ledger</h1></div>' +
+      hero(
+        'Net receipts',
+        w.net,
+        'Gross',
+        amount(w.gross),
+        'Total fees',
+        amount(w.fees + w.commission),
+      ) +
+      info(
+        ['Paystack fees', amount(w.fees)],
+        ['SynthaxLab commission', amount(w.commission)],
+        ['New checkouts', subscription?.plan === 'Premium' ? 'Premium · 0%' : 'Free · 1%'],
+      ) +
+      notice(
+        routeEnabled
+          ? 'Paystack handles settlement directly. Check your bank or Paystack for payout status. Receipts exclude later refunds and disputes.'
+          : 'New payments are paused or your Paystack subaccount needs setup. Contact SynthaxLab.',
+      ) +
+      label('Recent payments', 'nav:Payments', 'All payments') +
+      card(
+        data.payments
+          .slice(0, 8)
+          .map((p) => item('Payments', p))
+          .join(''),
+        'No payments yet',
+      )
+    )
   return (
     '<div class="titlebar"><h1>Private wallet</h1>' +
     btn('nav:Requests', 'Requests', 'link') +
@@ -701,7 +759,15 @@ function walletPage() {
 }
 function more() {
   const options = owner
-    ? ['Projects', 'Plans', 'Services', 'Payments', 'Domains', 'Support', 'Requests']
+    ? [
+        'Projects',
+        'Plans',
+        'Services',
+        'Payments',
+        'Domains',
+        'Support',
+        ...(livePayments ? [] : ['Requests']),
+      ]
     : ['Projects', 'Domains', 'Payments']
   return (
     '<div class="grid"><div><h1>More</h1>' +
@@ -769,7 +835,9 @@ function more() {
     notice(
       offline()
         ? 'Local demo · Use fictional data only. Profiles on this device can switch between roles. No payments or messages leave the demo.'
-        : 'Connected to ' + server + ' · Records are online. Payments are in test mode.',
+        : 'Connected to ' +
+            server +
+            (livePayments ? ' · Live payments through Paystack.' : ' · Payments are in test mode.'),
     ) +
     '</div></div>'
   )
@@ -852,7 +920,7 @@ function render() {
     : ['Home', 'Services', 'Invoices', 'Support', 'More']
   $('top').innerHTML =
     '<div class="grow"><span class="sub">ServiceHub+　/　' +
-    (offline() ? 'Demo' : 'Online') +
+    (offline() ? 'Demo' : livePayments ? 'Live' : 'Test') +
     ' · ' +
     (owner ? 'Owner' : 'Client') +
     '</span>' +
@@ -870,6 +938,13 @@ function render() {
     )
     .join('')
   $('page').innerHTML =
+    (livePayments && ['Invoices', 'Payments'].includes(tab)
+      ? notice(
+          routeEnabled
+            ? 'Live payments · Paystack charges real money.'
+            : 'Live checkout unavailable. Do not send money outside the app.',
+        )
+      : '') +
     (tab === 'Home'
       ? homePage()
       : tab === 'More'
@@ -1093,15 +1168,24 @@ function edit(op, key = '') {
       return show(
         'Business settings',
         field('name', 'Business name', data.name) +
-          dropdown('route', 'Payment route for new invoices', ['Wallet', 'Bank'], data.route) +
-          field('tax', 'Tax (%)', data.tax / 100, 'number') +
-          label('Business account') +
-          notice(
-            'Use test data only. Bank invoices show these details to the billed client. Existing invoices keep their original details.',
+          dropdown(
+            'route',
+            'Payment route for new invoices',
+            livePayments ? ['Wallet'] : ['Wallet', 'Bank'],
+            data.route,
           ) +
-          opt('bank', 'Bank', data.account?.bank) +
-          opt('holder', 'Account name', data.account?.holder) +
-          opt('number', 'Account number · 10 digits', data.account?.number),
+          field('tax', 'Tax (%)', data.tax / 100, 'number') +
+          (livePayments
+            ? notice(
+                'Paystack settles to your verified business subaccount. Contact SynthaxLab for changes.',
+              )
+            : label('Business account') +
+              notice(
+                'Use test data only. Bank invoices show these details to the billed client. Existing invoices keep their original details.',
+              ) +
+              opt('bank', 'Bank', data.account?.bank) +
+              opt('holder', 'Account name', data.account?.holder) +
+              opt('number', 'Account number · 10 digits', data.account?.number)),
       )
     case 'settle':
       if (!data.account)
@@ -1293,12 +1377,12 @@ function detail(section, key) {
           ['Due', format(r.due, true)],
           ['Subtotal', amount(r.base)],
           ['Tax', amount(r.tax)],
-          ['Payment route', r.route],
+          ['Payment route', livePayments ? 'Paystack' : r.route],
         ) +
         banking(r.account)
       if (unpaid(r)) {
         if (pending) h += btn('detail:Payments:' + pending.id, 'View pending payment', 'primary')
-        if (r.route === 'Bank' && !pending)
+        if (!livePayments && r.route === 'Bank' && !pending)
           h += fields(
             'transfer',
             key,
@@ -1309,9 +1393,16 @@ function detail(section, key) {
         if (r.route === 'Wallet')
           h += offline()
             ? run('checkout', 'Simulate payment', 'primary')
-            : routeEnabled
-              ? run('checkout', 'Open test checkout', 'primary')
-              : notice('Paystack test checkout is disabled on this server.')
+            : livePayments
+              ? owner
+                ? notice('Only the billed client can pay this invoice through Paystack.')
+                : routeEnabled
+                  ? notice('Real payment · Check the business and amount before continuing.') +
+                    run('checkout', 'Pay ' + money(r.amount) + ' with Paystack', 'primary')
+                  : notice('Checkout is unavailable. Contact the business.')
+              : routeEnabled
+                ? run('checkout', 'Open test checkout', 'primary')
+                : notice('Paystack test checkout is disabled on this server.')
         if (owner && !pending) h += btn('ask:cancel:' + key, 'Cancel invoice')
       }
       h += related('Payments', (p) => p.invoiceId === key)
@@ -1323,10 +1414,22 @@ function detail(section, key) {
         info(
           ['Invoice', r.code],
           ['Client', cn],
-          ['Route', r.route],
+          ['Route', livePayments ? 'Paystack' : r.route],
           ['Reference', r.ref],
           ['Date', format(r.paidAt || r.at, true)],
-          ['Fee', r.fee == null ? '' : amount(r.fee)],
+          [
+            livePayments ? 'Paystack fee' : 'Fee',
+            r.fee == null || (livePayments && r.status !== 'Paid') ? '' : amount(r.fee),
+          ],
+          ['Plan at checkout', owner && r.live ? r.checkoutPlan : ''],
+          [
+            'SynthaxLab commission',
+            owner && r.live && ['Paid', 'Pending'].includes(r.status) ? amount(r.commission) : '',
+          ],
+          [
+            'Net receipt',
+            owner && r.live && r.status === 'Paid' ? amount(r.amount - r.fee - r.commission) : '',
+          ],
         )
       if (r.status === 'Pending')
         h +=
@@ -1338,7 +1441,11 @@ function detail(section, key) {
                 btn('ask:confirm:' + key, 'Confirm test credit', 'primary') +
                 btn('ask:reject:' + key, 'Reject reference')
               : notice('Awaiting owner review.')
-            : btn('verify:' + key, 'Verify test checkout', 'primary')
+            : btn(
+                'verify:' + key,
+                livePayments ? 'Check payment status' : 'Verify test checkout',
+                'primary',
+              )
       return panel('Payment details', h + btn('detail:Invoices:' + r.invoiceId, 'View invoice'))
     }
     case 'Requests':

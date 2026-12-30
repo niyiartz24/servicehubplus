@@ -77,7 +77,7 @@ public class MainActivity extends Activity {
                       && "checkout.paystack.com".equals(u.getHost()) && u.getUserInfo()==null && u.getPort()==-1) {
                     try { startActivity(new Intent(Intent.ACTION_VIEW,u)); }
                     catch (ActivityNotFoundException e) {
-                        Toast.makeText(MainActivity.this,"Install a browser for test checkout",Toast.LENGTH_LONG).show();
+                        Toast.makeText(MainActivity.this,"Install a browser for Paystack checkout",Toast.LENGTH_LONG).show();
                     }
                 }
                 return true;

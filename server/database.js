@@ -94,6 +94,8 @@ export async function database(file, databaseUrl, namespace = 'servicehub') {
  CREATE TABLE IF NOT EXISTS sessions(hash TEXT PRIMARY KEY,uid TEXT NOT NULL REFERENCES accounts,expires BIGINT NOT NULL);
  CREATE TABLE IF NOT EXISTS invites(hash TEXT PRIMARY KEY,bid TEXT REFERENCES businesses,clientid TEXT,email TEXT,expires BIGINT,UNIQUE(bid,clientid));
  CREATE TABLE IF NOT EXISTS charges(ref TEXT PRIMARY KEY,bid TEXT REFERENCES businesses,url TEXT);
+ CREATE TABLE IF NOT EXISTS payment_environment (slot INTEGER PRIMARY KEY CHECK(slot=1), mode TEXT NOT NULL CHECK(mode IN ('live','test')));
+ CREATE TABLE IF NOT EXISTS checkout_routes(ref TEXT PRIMARY KEY REFERENCES charges(ref),destination TEXT NOT NULL,payer TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS audit(at BIGINT,bid TEXT,uid TEXT,action TEXT,revision INTEGER);
  CREATE TABLE IF NOT EXISTS recovery(hash TEXT PRIMARY KEY,uid TEXT UNIQUE REFERENCES accounts,expires BIGINT);
  CREATE TABLE IF NOT EXISTS preferences(uid TEXT REFERENCES accounts,bid TEXT REFERENCES businesses,PRIMARY KEY(uid,bid));

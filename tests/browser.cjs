@@ -99,7 +99,46 @@ const { chromium } = require('playwright'),
     console.log('Demo cash, bank, reservations, persistence and full setup OK')
     const { app } = await import('../server/index.js')
     const codes = new Map()
-    const { server } = await app({
+    const destinations = new Map()
+    let tx
+    const { server, store } = await app({
+      mode: 'live',
+      key: 'sk_live_mock',
+      paused: false,
+      destinations,
+      http: async (url, options) => {
+        if (url.includes('/subaccount/'))
+          return Response.json({
+            status: true,
+            data: {
+              domain: 'live',
+              subaccount_code: 'ACCT_mock',
+              active: true,
+              is_verified: true,
+              percentage_charge: 0,
+            },
+          })
+        if (url.endsWith('initialize')) {
+          tx = JSON.parse(options.body)
+          return Response.json({
+            status: true,
+            data: {
+              reference: tx.reference,
+              authorization_url: 'https://checkout.paystack.com/simulated',
+            },
+          })
+        }
+        return Response.json({
+          status: true,
+          data: {
+            ...tx,
+            fees: 10000,
+            customer: { email: tx.email },
+            status: 'success',
+            domain: 'live',
+          },
+        })
+      },
       file: ':memory:',
       adminEmail: 'owner@example.test',
       deliver: async (to, sub, body) => codes.set(to, body.match(/\d{8}/)[0]),
@@ -157,6 +196,13 @@ const { chromium } = require('playwright'),
     await fill('email', 'owner@example.test')
     await fill('password', 'only-for-test-378')
     await save()
+    destinations.set((await store.get('SELECT bid FROM businesses')).bid, 'ACCT_mock')
+    await tap('nav:Wallet')
+    assert.match(await text(), /Payment ledger/)
+    assert.match(await text(), /Premium · 0%/)
+    assert.match(await text(), /SynthaxLab commission/)
+    assert.doesNotMatch(await text(), /Request settlement/)
+    await tap('nav:Home')
     await tap('form:client')
     await fill('name', 'Alice')
     await fill('email', 'a@example.test')
@@ -180,6 +226,22 @@ const { chromium } = require('playwright'),
     await save()
     assert.match(await text(), /Web services/)
     assert.doesNotMatch(await text(), /Wallet/)
+    await tap('nav:Invoices')
+    await first('detail:Invoices:')
+    await first('run:checkout:')
+    assert.match(await text(), /real charge/)
+    assert.equal(tx.transaction_charge, 0)
+    assert.equal(
+      await p.locator('#sheet a').getAttribute('href'),
+      'https://checkout.paystack.com/simulated',
+    )
+    await tap('nav:Payments')
+    await first('detail:Payments:')
+    await first('verify:')
+    assert.match(await text(), /Paid/)
+    await tap('close')
+    await tap('nav:Home')
+    console.log('Simulated live UI verified from invoice to receipt')
     await tap('form:ticket')
     await fill('title', 'Issue')
     await fill('text', 'Test reply')

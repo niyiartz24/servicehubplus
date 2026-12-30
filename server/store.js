@@ -159,12 +159,16 @@ export async function openStore(filename, databaseUrl, namespace) {
     await write(b, a.uid, 'join')
     return b.id
   }
-  async function mutate(a, bid, op, p, rev) {
+  async function mutate(a, bid, op, p, rev, destination) {
     const { b, who, access } = await scope(a.uid, bid)
     check(b.revision === rev, 'This business changed. Refresh and try again.', 409)
     let code, charge
     if (op === 'invite') code = await invite(b, who, p.id)
     else {
+      if (op === 'checkout' && destination !== undefined) {
+        check(destination, 'Checkout unavailable for this business', 403)
+        check(who.role === 'client', 'Only the billed client can pay this invoice', 403)
+      }
       const before = activeClients(b)
       const result = act(b, who, op, p, id)
       if (access.limit !== null && activeClients(b) > access.limit && activeClients(b) > before)
@@ -184,6 +188,31 @@ export async function openStore(filename, databaseUrl, namespace) {
           charge.ref,
           b.id,
         )
+        if (destination) {
+          // One reference keeps its original fee even across retries, upgrades and expiry.
+          if (!result.live) {
+            result.live = true
+            result.checkoutPlan = access.plan
+            result.commission =
+              access.plan === 'Premium' ? 0 : Math.floor((result.amount + 50) / 100)
+          }
+          charge.commission = result.commission
+          await exec(
+            'INSERT INTO checkout_routes(ref,destination,payer) VALUES(?,?,?) ON CONFLICT DO NOTHING',
+            charge.ref,
+            destination,
+            charge.email,
+          )
+          const saved = await get(
+            'SELECT destination,payer FROM checkout_routes WHERE ref=?',
+            charge.ref,
+          )
+          check(
+            saved.destination === destination && saved.payer === charge.email,
+            'Payment destination changed. Contact support before paying.',
+            409,
+          )
+        }
       }
       reminders(b, today(), id)
     }

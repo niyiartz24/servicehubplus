@@ -1,29 +1,99 @@
 import { GoogleAuth } from 'google-auth-library'
-import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { createHash, createPrivateKey } from 'node:crypto'
 import { check, offset, today } from '../shared/model.js'
 const sha = (s) => createHash('sha256').update(s).digest('hex')
 const categories = ['billing', 'renewals', 'support', 'business', 'admin']
 const dayMs = 86400000
 const safe = (s) => typeof s === 'string' && /^[a-zA-Z0-9_-]{32,128}$/.test(s)
-export function firebase(env = process.env, http = fetch) {
-  const {
-    FCM_PROJECT_ID: project,
-    FCM_APP_ID: appId,
-    FCM_API_KEY: apiKey,
-    FCM_SENDER_ID: sender,
-    GOOGLE_APPLICATION_CREDENTIALS: file,
-  } = env
-  if (!project && !appId && !sender && !apiKey) return null
+const packageName = 'com.synthaxlab.servicehubplus.pilot'
+const publicNames = ['FCM_PROJECT_ID', 'FCM_APP_ID', 'FCM_API_KEY', 'FCM_SENDER_ID']
+function clean(value) {
+  const s = typeof value === 'string' ? value.trim() : ''
+  return s.length >= 2 && ['"', "'"].includes(s[0]) && s.at(-1) === s[0] ? s.slice(1, -1).trim() : s
+}
+
+// Firebase is an optional delivery path. Never log credentials or send raw file
+// contents to a phone. The two configuration sources are intentionally separate.
+export function firebase(env = process.env, http = fetch, warn = console.warn) {
+  function fallback(reason) {
+    warn('[FCM] Background checks only. ' + reason)
+    return null
+  }
+  let [project, appId, apiKey, sender] = publicNames.map((name) => clean(env[name]))
+  const clientFile = clean(env.FCM_ANDROID_CONFIG_FILE)
+  const file = clean(env.GOOGLE_APPLICATION_CREDENTIALS)
+  if (clientFile) {
+    let json
+    try {
+      json = JSON.parse(readFileSync(clientFile, 'utf8').replace(/^\uFEFF/, ''))
+    } catch {
+      return fallback(
+        'FCM_ANDROID_CONFIG_FILE must point to readable google-services.json containing valid JSON.',
+      )
+    }
+    const match =
+      Array.isArray(json?.client) &&
+      json.client.find((c) => c?.client_info?.android_client_info?.package_name === packageName)
+    if (!match)
+      return fallback('FCM_ANDROID_CONFIG_FILE has no Android client for ' + packageName + '.')
+    project = clean(json.project_info?.project_id)
+    sender = clean(json.project_info?.project_number)
+    appId = clean(match.client_info.mobilesdk_app_id)
+    apiKey = clean(match.api_key?.[0]?.current_key)
+  } else if (!project && !appId && !sender && !apiKey && !file) return null
+  const errors = []
+  if (!/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(project))
+    errors.push('FCM_PROJECT_ID must be the project ID, not the display name')
+  if (!/^\d+$/.test(sender)) errors.push('FCM_SENDER_ID must be the numeric project_number')
+  if (!/^1:\d+:android:[a-zA-Z0-9]+$/.test(appId))
+    errors.push('FCM_APP_ID must be the complete Android mobilesdk_app_id')
+  else if (sender && appId.split(':')[1] !== sender)
+    errors.push('FCM_APP_ID and FCM_SENDER_ID do not match')
+  if (!/^AIza[A-Za-z0-9_-]{35}$/.test(apiKey))
+    errors.push('FCM_API_KEY must be the Android current_key')
+  if (!file)
+    errors.push(
+      'GOOGLE_APPLICATION_CREDENTIALS must be the path to the private service account JSON file',
+    )
+  if (errors.length)
+    return fallback((clientFile ? 'Check FCM_ANDROID_CONFIG_FILE. ' : '') + errors.join('. ') + '.')
+  let key
+  try {
+    key = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''))
+  } catch {
+    return fallback(
+      'GOOGLE_APPLICATION_CREDENTIALS file missing, unreadable or invalid JSON. Check the Render secret filename.',
+    )
+  }
   if (
-    !file ||
-    !/^[-a-z0-9]+$/.test(project || '') ||
-    !apiKey ||
-    !/^\d+$/.test(sender || '') ||
-    !appId?.startsWith('1:' + sender + ':android:')
+    key?.type !== 'service_account' ||
+    typeof key.client_email !== 'string' ||
+    !key.client_email.includes('@') ||
+    typeof key.private_key !== 'string'
   )
-    throw Error('Check the FCM public configuration and server credentials')
+    return fallback(
+      'GOOGLE_APPLICATION_CREDENTIALS needs a service account key file, not google-services.json.',
+    )
+  if (key.project_id !== project)
+    return fallback(
+      'The service account project_id differs from FCM_PROJECT_ID. Use the same Firebase project for both files.',
+    )
+  try {
+    if (createPrivateKey(key.private_key).asymmetricKeyType !== 'rsa')
+      return fallback('Service account key type is invalid.')
+  } catch {
+    return fallback(
+      'Invalid service account private_key. Copy the entire JSON into Render Secret Files unchanged.',
+    )
+  }
   const auth = new GoogleAuth({
-    keyFile: file,
+    credentials: {
+      type: 'service_account',
+      project_id: project,
+      client_email: key.client_email,
+      private_key: key.private_key,
+    },
     scopes: ['https://www.googleapis.com/auth/firebase.messaging'],
   })
   return {
@@ -44,6 +114,11 @@ export function firebase(env = process.env, http = fetch) {
       if (res.ok) return 'ok'
       const err = await res.json()
       if (err.error?.details?.some((d) => d.errorCode === 'UNREGISTERED')) return 'invalid'
+      if (res.status === 403)
+        warn(
+          '[FCM] Send denied. Check the Firebase Cloud Messaging API, IAM send permission and project match.',
+        )
+      if (res.status === 401) warn('[FCM] Send unauthorized. Check the service account key.')
       throw Error('Push delivery failed')
     },
   }
@@ -286,7 +361,7 @@ export function notifications(store, adminEmail, provider, proof) {
       Date.now(),
     )
     check(row && row.binding === p.binding, 'Reconnect your device', 403)
-    if (p.registration) {
+    if (provider && p.registration) {
       check(
         provider &&
           typeof p.registration === 'string' &&

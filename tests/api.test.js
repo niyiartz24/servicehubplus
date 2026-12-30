@@ -8,9 +8,10 @@ import { review, today, offset, next, ledger, reminders } from '../shared/model.
 import { sandbox } from '../shared/demo.js'
 const password = 'demo-password-42'
 const key = 'sk_test_sandbox'
-async function fixture(t, deliver = null) {
+async function fixture(t, deliver = null, options = {}) {
   const gateway = { data: {}, transactions: [] }
   const http = async (url, params) => {
+    if (url.includes('/subaccount/')) return Response.json({ status: true, data: gateway.sub })
     if (url.endsWith('/initialize')) {
       const req = JSON.parse(params.body)
       gateway.transactions.push(req)
@@ -28,6 +29,7 @@ async function fixture(t, deliver = null) {
     key,
     http,
     limit: 100,
+    ...options,
     deliver: async (...args) => {
       if (args[1].includes('verification code')) codes.set(args[0], args[2].match(/\d{8}/)[0])
       else if (deliver) await deliver(...args)
@@ -39,7 +41,11 @@ async function fixture(t, deliver = null) {
     const res = await fetch('http://127.0.0.1:' + server.address().port + route, {
       method: 'POST',
       headers: { 'content-type': 'application/json', Authorization: 'Bearer ' + token, ...headers },
-      body: JSON.stringify(p),
+      body: JSON.stringify(
+        options.mode === 'live' && route !== '/paystack/events'
+          ? { paymentUI: 501, confirmLive: true, ...p }
+          : p,
+      ),
     })
     const json = await res.json()
     assert.ok(
@@ -343,4 +349,172 @@ test('Concurrent edits cannot overwrite each other at the same revision', async 
   const updated = await state()
   assert.equal(updated.revision, revision + 1)
   assert.equal(updated.clients.filter((c) => ['morning', 'evening'].includes(c.name)).length, 1)
+})
+test('Live invoices require a matching verified beneficiary, the current UI and the correct client', async (t) => {
+  const destinations = new Map()
+  const key = 'sk_live_simulation'
+  const { first, alice, act, serviceId, call, bid, gateway, state } = await fixture(t, null, {
+    key,
+    mode: 'live',
+    paused: false,
+    destinations,
+  })
+  const i = (await act('renew', { id: serviceId }, first.token)).state.invoices[0]
+  const p = { id: i.id, amount: 1, subaccount: 'ACCT_attacker' }
+  await call('/state', { bid, paymentUI: null }, first.token, 426)
+  await act('checkout', p, first.token, 503)
+  destinations.set(bid, 'ACCT_expected')
+  await call('/action', { bid, op: 'checkout', p, paymentUI: null }, first.token, 426)
+  await call('/action', { bid, op: 'checkout', p, confirmLive: false }, first.token, 409)
+  await act('settle', { amount: '1' }, alice.token, 403)
+  await act(' settle', { amount: '1' }, alice.token, 400)
+  await act('transfer', { id: i.id, reference: 'x' }, first.token, 403)
+  await act('checkout', p, alice.token, 403)
+  gateway.sub = {
+    domain: 'live',
+    active: true,
+    is_verified: false,
+    subaccount_code: 'ACCT_expected',
+    percentage_charge: 0,
+  }
+  await act('checkout', p, first.token, 409)
+  assert.equal(gateway.transactions.length, 0)
+  gateway.sub.is_verified = true
+  const result = await act('checkout', p, first.token)
+  assert.equal(result.paymentMode, 'live')
+  const payment = result.state.payments[0],
+    ref = payment.ref
+  assert.deepEqual(gateway.transactions, [
+    {
+      email: 'first@example.test',
+      amount: i.amount,
+      currency: 'NGN',
+      reference: ref,
+      bearer: 'subaccount',
+      transaction_charge: 1000,
+      subaccount: 'ACCT_expected',
+    },
+  ])
+  destinations.set(bid, 'ACCT_changed')
+  await act('checkout', p, first.token, 409)
+  destinations.delete(bid)
+  const good = {
+    domain: 'live',
+    status: 'success',
+    currency: 'NGN',
+    amount: i.amount,
+    reference: ref,
+    fees: 1500,
+    customer: { email: 'first@example.test' },
+    subaccount: { subaccount_code: 'ACCT_expected' },
+  }
+  for (const delta of [
+    { domain: 'test' },
+    { amount: 10 },
+    { fees: -1 },
+    { currency: 'USD' },
+    { customer: {} },
+    { subaccount: null },
+    { transaction_charge: 0 },
+    { fees: i.amount },
+    { subaccount: 'ACCT_other' },
+  ]) {
+    gateway.data = { ...good, ...delta }
+    await call('/verify', { bid, p: { id: payment.id } }, first.token, 409)
+  }
+  assert.equal((await state()).wallet.net, 0)
+  gateway.data = good
+  const event = { event: 'charge.success', data: { reference: ref } }
+  const sign = (k) => createHmac('sha512', k).update(JSON.stringify(event)).digest('hex')
+  await call('/paystack/events', event, '', 401, {
+    'x-paystack-signature': sign('sk_test_sandbox'),
+  })
+  await Promise.all(
+    [1, 2].map(() =>
+      call('/paystack/events', event, '', 200, { 'x-paystack-signature': sign(key) }),
+    ),
+  )
+  const after = await state()
+  assert.equal(after.wallet.net, i.amount - 1500 - 1000)
+  assert.equal(after.wallet.commission, 1000)
+  assert.equal(after.wallet.fees, 1500)
+  assert.equal(after.payments[0].checkoutPlan, 'Free')
+  assert.equal(payment.commission, undefined)
+  assert.equal(payment.checkoutPlan, undefined)
+  assert.equal(after.invoices[0].status, 'Paid')
+  assert.equal(after.services[0].history.filter((e) => e.action.startsWith('Paid')).length, 1)
+  assert.equal(after.events[0].headline, 'Payment confirmed')
+})
+
+test('Commission uses the plan at initial checkout, rounds in kobo and never increases the invoice', async (t) => {
+  const destinations = new Map()
+  const { first, act, call, clientId, store, bid, gateway, state } = await fixture(t, null, {
+    key: 'sk_live_simulation',
+    mode: 'live',
+    paused: false,
+    destinations,
+  })
+  destinations.set(bid, 'ACCT_expected')
+  gateway.sub = {
+    domain: 'live',
+    active: true,
+    is_verified: true,
+    subaccount_code: 'ACCT_expected',
+    percentage_charge: 0,
+  }
+  const setPremium = async (time) =>
+    store.exec("UPDATE business_access SET tier='Premium',until_ms=? WHERE bid=?", time, bid)
+  const invoice = async (amount) =>
+    (await act('invoice', { amount, label: 'Renewal', due: today(), clientId })).state.invoices[0]
+  const pay = async (i) =>
+    (await act('checkout', { id: i.id, commission: 0, checkoutPlan: 'Premium' }, first.token)).state
+      .payments[0]
+  const verify = async (p, commission) => {
+    gateway.data = {
+      domain: 'live',
+      reference: p.ref,
+      currency: 'NGN',
+      amount: p.amount,
+      fees: 150,
+      status: 'success',
+      transaction_charge: commission,
+      customer: { email: 'first@example.test' },
+      subaccount: 'ACCT_expected',
+    }
+    await call('/verify', { bid, p: { id: p.id } }, first.token)
+  }
+  const a = await invoice('1000.50')
+  const firstPay = await pay(a)
+  assert.equal(gateway.transactions[0].amount, 100050)
+  assert.equal(gateway.transactions[0].transaction_charge, 1001)
+  await setPremium(Date.now() + 86400000)
+  assert.equal((await pay(a)).ref, firstPay.ref)
+  assert.equal(gateway.transactions.length, 1)
+  await verify(firstPay, 1001)
+  const b = await invoice('1000.50')
+  const secondPay = await pay(b)
+  assert.equal(gateway.transactions[1].transaction_charge, 0)
+  await setPremium(Date.now() - 1)
+  await verify(secondPay, 0)
+  await pay(await invoice('1000.49'))
+  assert.equal(gateway.transactions[2].transaction_charge, 1000)
+  const ledger = (await state()).wallet
+  assert.equal(ledger.commission, 1001)
+  assert.equal(ledger.fees, 300)
+  assert.equal(ledger.net, 200100 - 300 - 1001)
+})
+
+test('Live checkout pause denies new payments even with a configured destination', async (t) => {
+  const destinations = new Map()
+  const { bid, first, serviceId, act, gateway, call } = await fixture(t, null, {
+    mode: 'live',
+    key: 'sk_live_mock',
+    paused: true,
+    destinations,
+  })
+  destinations.set(bid, 'ACCT_test')
+  const i = (await act('renew', { id: serviceId }, first.token)).state.invoices[0]
+  await call('/state', { bid, paymentUI: 5 }, first.token, 426)
+  await act('checkout', { id: i.id }, first.token, 503)
+  assert.equal(gateway.transactions.length, 0)
 })

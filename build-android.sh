@@ -10,7 +10,7 @@ mkdir -p "$(dirname "$key")"
 if [[ ! -e "$key" ]]; then
  keytool -genkeypair -keyalg RSA -keysize 3072 -validity 3650 -alias prototype -dname "CN=ServiceHubPlus Local Test" -keystore "$key" -storepass android -keypass android
 fi
-apk=dist/ServiceHubPlus-v0.4.0.apk
+apk=dist/ServiceHubPlus-v0.5.1.apk
 "$BT/apksigner" sign --ks "$key" --ks-pass pass:android --out "$apk" android/app/build/outputs/apk/release/app-release-unsigned.apk
 "$BT/apksigner" verify --verbose "$apk"
 "$BT/aapt" dump badging "$apk"

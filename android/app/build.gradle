@@ -11,8 +11,8 @@ android {
         applicationId 'com.synthaxlab.servicehubplus.pilot'
         minSdk 26
         targetSdk 35
-        versionCode 6
-        versionName '0.4.0'
+        versionCode 8
+        versionName '0.5.1'
     }
 }
 dependencies { implementation 'com.google.firebase:firebase-messaging:24.1.0' }

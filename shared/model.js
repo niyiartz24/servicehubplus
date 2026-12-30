@@ -102,7 +102,8 @@ export const sum = (list, fn) => list.reduce((s, x) => s + fn(x), 0)
 export function ledger(b) {
   const eligible = b.payments.filter((p) => p.route === 'Wallet' && p.status === 'Paid')
   const gross = sum(eligible, (p) => p.amount),
-    fees = sum(eligible, (p) => p.fee)
+    fees = sum(eligible, (p) => p.fee),
+    commission = sum(eligible, (p) => p.commission ?? 0)
   const reserved = sum(
     b.requests.filter((r) => ['Requested', 'Processing'].includes(r.status)),
     (r) => r.amount,
@@ -114,10 +115,11 @@ export function ledger(b) {
   return {
     gross,
     fees,
-    net: gross - fees,
+    commission,
+    net: gross - fees - commission,
     reserved,
     paid,
-    available: gross - fees - reserved - paid,
+    available: gross - fees - commission - reserved - paid,
   }
 }
 export function workspace(id, name) {
@@ -194,7 +196,7 @@ export function stateFor(b, who) {
     plans: [],
     services: common.services.map(({ internal, provider, history, planId, ...s }) => s),
     tickets: common.tickets.map((t) => ({ ...t, messages: t.messages.filter((m) => !m.internal) })),
-    payments: common.payments.map(({ fee, ...p }) => p),
+    payments: common.payments.map(({ fee, commission, checkoutPlan, ...p }) => p),
   }
 }
 export function cycleStatus(b, day = today(), id) {
@@ -294,7 +296,7 @@ export function receipt(b, p, id, day) {
     'Payments',
     day,
     p.id,
-    'Test payment confirmed',
+    p.live ? 'Payment confirmed' : 'Test payment confirmed',
   )
 }
 export function verifyWallet(b, ref, data, id, day = today()) {
@@ -308,7 +310,7 @@ export function verifyWallet(b, ref, data, id, day = today()) {
       data.status === 'success' &&
       Number.isSafeInteger(data.fees) &&
       data.fees >= 0 &&
-      data.fees <= p.amount,
+      data.fees <= p.amount - (p.commission ?? 0),
     'Payment has not been verified',
     409,
   )

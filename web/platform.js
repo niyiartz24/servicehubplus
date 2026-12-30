@@ -125,6 +125,9 @@ function subscriptionPage() {
           ' / month</b></div>',
       ) +
       notice(
+        'Live invoice commission is 1% on Free and 0% on Premium. We use your plan when checkout starts. Paystack fees are separate and the client pays the invoice total.',
+      ) +
+      notice(
         'SynthaxLab reviews each request manually. No payment will be taken and there is no automatic renewal.',
       ) +
       (!profile.verified
@@ -246,6 +249,7 @@ function businessDetails(id) {
     label('Workspace', 'admin', 'All businesses') +
       info(
         ['Owner', w.owner],
+        ['Business ID', w.id],
         ['Email', w.verified ? 'Verified' : 'Unverified'],
         ['Access', w.status],
         ['Reason', w.reason],
