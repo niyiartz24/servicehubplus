@@ -1,3 +1,4 @@
+import { activeDatabase } from './target.js'
 import { notifications, firebase } from './push.js'
 import { verification } from './verification.js'
 import { platform, premiumPrice } from './platform.js'
@@ -29,6 +30,7 @@ export async function app({
   deliver = null,
   adminEmail = '',
   approvalRequired = false,
+  maintenance = false,
   provider = null,
   cronKey = '',
 } = {}) {
@@ -77,6 +79,7 @@ export async function app({
       }
     })
   async function handle(req) {
+    check(!maintenance, 'Account upgrade in progress. Please sign in again shortly.', 503)
     check(req.method === 'POST', 'Use POST', 405)
     const chunks = []
     let size = 0
@@ -302,6 +305,7 @@ export async function app({
       res.end(
         JSON.stringify({
           version: '0.5.1',
+          maintenance,
           mode,
           liveCheckout: live && !paused && pay.enabled && destinations.size > 0,
         }),
@@ -367,6 +371,7 @@ export async function app({
   timer.unref()
   const emailTimer =
     deliver &&
+    !maintenance &&
     setInterval(
       () =>
         Date.now() - lastActivity < 90000 &&
@@ -403,25 +408,37 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     process.env.RENDER !== 'true' &&
     (process.env.HOST || '127.0.0.1') === '127.0.0.1' &&
     !process.env.DATABASE_URL
-  if (process.env.ACCOUNT_IMPORT === 'inventory' && paymentConfig().mode === 'test') {
+  const config = paymentConfig()
+  const maintenance = process.env.MIGRATION_PAUSE === 'true'
+  const action = process.env.ACCOUNT_IMPORT || 'off'
+  if (action !== 'off') {
+    if (config.mode !== 'test' || (action === 'apply' && !maintenance))
+      throw Error('Import requires pilot mode and a write pause for apply')
+    if (action === 'rehearse') {
+      paymentConfig({ ...process.env, PAYMENT_MODE: 'live', LIVE_CHECKOUT_ENABLED: 'false' })
+    }
     const { runImport, safeFailure } = await import('./migrate-accounts.js')
     try {
-      console.log(
-        'ServiceHub inventory',
-        JSON.stringify(await runImport(process.env.DATABASE_URL, null, 'inventory')),
+      const report = await runImport(
+        process.env.DATABASE_URL,
+        process.env.LIVE_DATABASE_NAME,
+        action,
       )
+      console.log('ServiceHub import', JSON.stringify(report))
     } catch (e) {
-      console.warn('ServiceHub inventory stopped', safeFailure(e))
+      console.error('ServiceHub import stopped', safeFailure(e))
+      process.exit(1)
     }
   }
   const { server } = await app({
-    databaseUrl: process.env.DATABASE_URL,
+    databaseUrl: activeDatabase(),
+    maintenance,
     adminEmail: process.env.SUPER_ADMIN_EMAIL,
     provider: firebase(),
     cronKey: process.env.REMINDER_JOB_KEY || '',
     approvalRequired: process.env.APPROVAL_MODE === 'manual',
     file: process.env.DB_FILE,
-    ...paymentConfig(),
+    ...config,
     deliver: localMail
       ? async (to, subject, body) => console.log('[LOCAL MAIL]', to, subject, body)
       : mailer({ key: process.env.RESEND_API_KEY, from: process.env.EMAIL_FROM }),

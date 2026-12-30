@@ -1,7 +1,8 @@
+import { activeDatabase } from './target.js'
 // Platform operator inventory. Does not print client profiles, bank data or earnings.
 import { openStore } from './store.js'
 process.umask(0o077)
-const store = await openStore(process.env.DB_FILE || 'servicehub.sqlite', process.env.DATABASE_URL)
+const store = await openStore(process.env.DB_FILE || 'servicehub.sqlite', activeDatabase())
 try {
   const rows = (await store.all('SELECT bid, body FROM businesses')).map(({ bid, body }) => {
     const b = JSON.parse(body)

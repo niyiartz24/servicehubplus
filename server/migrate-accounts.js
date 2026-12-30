@@ -4,7 +4,8 @@ import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 import { connectionString, ddl } from './database.js'
-import { workspace, email } from '../shared/model.js'
+import { liveTarget } from './target.js'
+import { workspace, email, ledger } from '../shared/model.js'
 
 class ImportError extends Error {}
 export function safeFailure(e) {
@@ -53,6 +54,53 @@ export function cleanBusiness(row) {
   )
   requireValid(Number.isSafeInteger(b.tax) && b.tax >= 0 && b.tax <= 10000, 'Invalid tax rate')
   clean.tax = b.tax
+  const select = (list, fields) => {
+    requireValid(Array.isArray(list), 'Missing catalog')
+    const ids = new Set()
+    return list.map((r) => {
+      requireValid(
+        typeof r.id === 'string' && r.id && !ids.has(r.id) && typeof r.name === 'string',
+        'Invalid catalog record',
+      )
+      ids.add(r.id)
+      const result = { id: r.id, name: r.name }
+      for (const key of fields.split(' ')) {
+        const v = r[key]
+        requireValid(
+          v == null || ['string', 'number', 'boolean'].includes(typeof v),
+          'Invalid catalog field',
+        )
+        if (v !== undefined) result[key] = v
+      }
+      return result
+    })
+  }
+  clean.projects = select(b.projects, 'at clientId url description')
+  for (const p of clean.projects)
+    requireValid(
+      clean.clients.some((c) => c.id === p.clientId),
+      'Invalid project owner',
+    )
+  clean.plans = select(b.plans, 'at type amount cycle days limits description enabled')
+  clean.services = select(
+    b.services,
+    'at clientId projectId planId type start cycle days amount usage provider internal',
+  )
+  for (const service of clean.services) {
+    requireValid(
+      clean.projects.some((p) => p.id === service.projectId && p.clientId === service.clientId) &&
+        clean.plans.some((p) => p.id === service.planId && p.type === service.type),
+      'Invalid service relationship',
+    )
+    // A test receipt may have advanced the date. Require the owner to review it.
+    const prior = b.services.find((s) => s.id === service.id)
+    Object.assign(service, {
+      due: '',
+      auto: false,
+      status: prior.status === 'Cancelled' ? 'Cancelled' : 'Suspended',
+      history: [],
+    })
+  }
   return { bid: row.bid, body: JSON.stringify(clean) }
 }
 
@@ -78,7 +126,6 @@ const emptyTables = [
   'audit',
   'moderation_log',
 ]
-const identifier = /^[a-z][a-z0-9_]{0,62}$/
 async function readRows(client) {
   const result = {}
   for (const [table, columns] of Object.entries(tables)) {
@@ -147,7 +194,7 @@ function validate(rows) {
 
 // Takes separate connections. A repeatable read on the pilot never updates or deletes rows.
 // The target schema, live marker, data and consistency checks commit atomically.
-export async function migrate(source, target, { apply = false } = {}) {
+export async function migrate(source, target, { apply = false, verify = false } = {}) {
   await source.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY')
   try {
     await source.query('SET LOCAL search_path TO pg_catalog, servicehub')
@@ -181,34 +228,43 @@ export async function migrate(source, target, { apply = false } = {}) {
     }
     const db = async (c) => (await c.query('SELECT current_database() AS name')).rows[0].name
     requireValid((await db(source)) !== (await db(target)), 'Use a different database')
-    await target.query('BEGIN')
+    await target.query(verify ? 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY' : 'BEGIN')
     try {
       await target.query("SET LOCAL lock_timeout = '5s'")
       await target.query('SET LOCAL search_path TO pg_catalog')
-      requireValid(
-        !(await target.query("SELECT 1 FROM pg_namespace WHERE nspname='servicehub'")).rowCount,
-        'Destination already has ServiceHub data or schema',
-      )
-      requireValid(
-        !(
-          await target.query(`SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+      if (verify) {
+        await target.query('SET LOCAL search_path TO pg_catalog, servicehub')
+        requireValid(
+          (await target.query('SELECT mode FROM servicehub.payment_environment WHERE slot=1'))
+            .rows[0]?.mode === 'live',
+          'Expected live database',
+        )
+      } else {
+        requireValid(
+          !(await target.query("SELECT 1 FROM pg_namespace WHERE nspname='servicehub'")).rowCount,
+          'Destination already has ServiceHub data or schema',
+        )
+        requireValid(
+          !(
+            await target.query(`SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
         WHERE n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_%'
         AND c.relkind IN ('r','p','v','m','f','S') LIMIT 1`)
-        ).rowCount,
-        'Destination is not empty',
-      )
-      await target.query('CREATE SCHEMA servicehub')
-      await target.query('SET LOCAL search_path TO servicehub, pg_catalog')
-      await target.query(ddl)
-      await target.query("INSERT INTO payment_environment(slot,mode) VALUES(1,'live')")
-      for (const [table, columns] of Object.entries(tables)) {
-        const fields = columns.split(',')
-        const params = fields.map((_, i) => '$' + (i + 1)).join(',')
-        for (const row of rows[table])
-          await target.query(
-            'INSERT INTO ' + table + '(' + columns + ') VALUES(' + params + ')',
-            fields.map((k) => row[k]),
-          )
+          ).rowCount,
+          'Destination is not empty',
+        )
+        await target.query('CREATE SCHEMA servicehub')
+        await target.query('SET LOCAL search_path TO servicehub, pg_catalog')
+        await target.query(ddl)
+        await target.query("INSERT INTO payment_environment(slot,mode) VALUES(1,'live')")
+        for (const [table, columns] of Object.entries(tables)) {
+          const fields = columns.split(',')
+          const params = fields.map((_, i) => '$' + (i + 1)).join(',')
+          for (const row of rows[table])
+            await target.query(
+              'INSERT INTO ' + table + '(' + columns + ') VALUES(' + params + ')',
+              fields.map((k) => row[k]),
+            )
+        }
       }
       const copy = await readRows(target)
       requireValid(isDeepStrictEqual(rows, copy), 'Destination differs from selected pilot records')
@@ -217,8 +273,32 @@ export async function migrate(source, target, { apply = false } = {}) {
         emptyTables.map((table) => 'SELECT 1 FROM ' + table).join(' UNION ALL ') + ' LIMIT 1',
       )
       requireValid(!empty.rowCount, 'Unexpected transaction or session records')
-      await target.query(apply ? 'COMMIT' : 'ROLLBACK')
-      return { stage: apply ? 'copied' : 'rehearsal rolled back', totals, excluded }
+      const live = {
+        invoices: 0,
+        payments: 0,
+        requests: 0,
+        walletKobo: 0,
+        projects: 0,
+        plans: 0,
+        services: 0,
+      }
+      for (const row of copy.businesses) {
+        const b = JSON.parse(row.body)
+        for (const key of ['invoices', 'payments', 'requests', 'projects', 'plans', 'services'])
+          live[key] += b[key].length
+        live.walletKobo += ledger(b).net
+      }
+      requireValid(
+        !live.invoices && !live.payments && !live.requests && live.walletKobo === 0,
+        'Unexpected payment data',
+      )
+      await target.query(apply && !verify ? 'COMMIT' : 'ROLLBACK')
+      return {
+        stage: verify ? 'verified' : apply ? 'copied' : 'rehearsal rolled back',
+        totals,
+        excluded,
+        live,
+      }
     } catch (e) {
       await target.query('ROLLBACK').catch(() => {})
       throw e
@@ -229,10 +309,11 @@ export async function migrate(source, target, { apply = false } = {}) {
 }
 export async function runImport(url, targetName, action) {
   requireValid(
-    ['inventory', 'rehearse', 'apply'].includes(action),
-    'Choose inventory, rehearse or apply',
+    ['inventory', 'rehearse', 'apply', 'verify'].includes(action),
+    'Choose inventory, rehearse, apply or verify',
   )
   const from = new URL(connectionString(url))
+  if (from.hostname.endsWith('.neon.tech')) from.hostname = from.hostname.replace(/-pooler\./, '.')
   const source = new Client({
     connectionString: from.href,
     enableChannelBinding: true,
@@ -252,23 +333,31 @@ export async function runImport(url, targetName, action) {
         canCreate: permission.rows[0]?.can_create === true,
       }
     }
-    if (action !== 'inventory') {
-      requireValid(
-        typeof targetName === 'string' &&
-          identifier.test(targetName) &&
-          targetName.startsWith('servicehub_live'),
-        'Invalid live database name',
-      )
-      const to = new URL(from)
-      to.pathname = '/' + targetName
-      target = new Client({
-        connectionString: to.href,
-        enableChannelBinding: true,
-        connectionTimeoutMillis: 15000,
-      })
-      await target.connect()
+    const destination = liveTarget(from.href, targetName)
+    target = new Client({
+      connectionString: destination,
+      enableChannelBinding: true,
+      connectionTimeoutMillis: 15000,
+    })
+    await target.connect()
+    requireValid(
+      (await target.query('SELECT current_database() AS name')).rows[0].name === targetName,
+      'Database mismatch',
+    )
+    if (
+      action === 'apply' &&
+      (await target.query("SELECT to_regnamespace('servicehub') IS NOT NULL AS present")).rows[0]
+        .present
+    ) {
+      // A restarted maintenance instance can only verify an existing copy.
+      return await migrate(source, target, { verify: true })
     }
-    return await migrate(source, target, { apply: action === 'apply' })
+    const report = await migrate(source, target, {
+      apply: action === 'apply',
+      verify: action === 'verify',
+    })
+    if (action === 'apply') return await migrate(source, target, { verify: true })
+    return report
   } finally {
     await target?.end()
     await source.end()

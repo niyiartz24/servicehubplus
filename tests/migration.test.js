@@ -6,10 +6,11 @@ import { app } from '../server/index.js'
 import { openStore } from '../server/store.js'
 import { pinMode } from '../server/payment-guard.js'
 import { cleanBusiness, runImport } from '../server/migrate-accounts.js'
-import { workspace } from '../shared/model.js'
+import { activeDatabase, liveTarget } from '../server/target.js'
+import { workspace, reminders, act } from '../shared/model.js'
 
 const row = (b) => ({ bid: b.id, body: JSON.stringify(b) })
-test('Financial fields, bank details, services, reminders and stale client attributes stay in the pilot', () => {
+test('Financial fields, bank details, reminders and stale client attributes stay in the pilot', () => {
   const b = workspace('one', 'Studio')
   Object.assign(b, {
     route: 'Bank',
@@ -19,7 +20,7 @@ test('Financial fields, bank details, services, reminders and stale client attri
     payments: [{ amount: 600 }],
     events: [{ title: 'invoice paid' }],
     requests: [{ amount: 500 }],
-    services: [{ history: ['Paid'] }],
+
     balance: 999,
   })
   b.clients.push({
@@ -107,6 +108,24 @@ test(
       { id: 'b', name: 'Paused', email: 'paused@example.test', enabled: false },
     ]
     b.payments = [{ status: 'Paid', route: 'Wallet', amount: 9000, fee: 500 }]
+    b.projects = [{ id: 'project', clientId: 'a', name: 'Site', invoices: ['TEST'] }]
+    b.plans = [{ id: 'plan', type: 'Domain', name: 'Yearly', amount: 9000, enabled: true }]
+    b.services = [
+      {
+        id: 'service',
+        name: 'Renewal',
+        type: 'Domain',
+        clientId: 'a',
+        projectId: 'project',
+        planId: 'plan',
+        cycle: 'Yearly',
+        due: '2030-08-05',
+        status: 'Active',
+        auto: true,
+        history: [{ action: 'Paid' }],
+        lastPayment: 'TEST',
+      },
+    ]
     b.requests = [{ amount: 500, status: 'Settled' }]
     b.invoices = [
       { status: 'Paid', amount: 9000 },
@@ -142,9 +161,31 @@ test(
     await assert.rejects(runImport(src, targetName, 'apply'), /mismatch/)
     await pilot.exec("UPDATE members SET clientid='a' WHERE role='client'")
     const result = await runImport(src, targetName, 'apply')
-    assert.equal(result.stage, 'copied')
+    assert.equal(result.stage, 'verified')
     assert.deepEqual(result.totals, trial.totals)
-    await assert.rejects(runImport(src, targetName, 'apply'), /already has/)
+    assert.deepEqual(await runImport(src, targetName, 'apply'), result)
+    assert.deepEqual(result.live, {
+      invoices: 0,
+      payments: 0,
+      requests: 0,
+      walletKobo: 0,
+      projects: 1,
+      plans: 1,
+      services: 1,
+    })
+    await assert.rejects(runImport(src, targetName, 'rehearse'), /already has/)
+    const env = { DATABASE_URL: src, LIVE_DATABASE_NAME: targetName }
+    assert.equal(activeDatabase(env), src)
+    assert.equal(activeDatabase({ ...env, PAYMENT_MODE: 'live' }), dst)
+    assert.throws(() => liveTarget(src, 'other'))
+    assert.throws(() => liveTarget(src, 'servicehub_live?x'))
+    const paused = await app({ databaseUrl: src, maintenance: true })
+    await new Promise((r) => paused.server.listen(0, '127.0.0.1', r))
+    const response = await fetch('http://127.0.0.1:' + paused.server.address().port + '/login', {
+      method: 'POST',
+    })
+    await new Promise((r) => paused.server.close(r))
+    assert.equal(response.status, 503)
     await assert.rejects(runImport(dst, null, 'inventory'), /marked test/)
     assert.deepEqual(await pilot.read(bid), before)
     assert.equal((await pilot.account(old)).uid, 'owner')
@@ -170,6 +211,26 @@ test(
     const client = await post('/login', { email: 'client@example.test', password })
     assert.equal(owner.verified, true)
     const view = await post('/state', { bid }, owner.token)
+    assert.equal(view.state.projects[0].invoices, undefined)
+    assert.equal(view.state.plans[0].name, 'Yearly')
+    const s = view.state.services[0]
+    assert.equal(s.auto, false)
+    assert.equal(s.status, 'Suspended')
+    assert.equal(s.due, '')
+    assert.deepEqual(s.history, [])
+    assert.equal(s.lastPayment, undefined)
+    assert.equal(
+      reminders(view.state, '2030-08-03', () => 'never'),
+      false,
+    )
+    assert.throws(
+      () => act(view.state, { role: 'owner' }, 'renew', { id: 'service' }, () => 'never'),
+      /unavailable/,
+    )
+    await assert.rejects(
+      runImport(src, targetName, 'apply'),
+      /Unexpected transaction or session records/,
+    )
     assert.equal(view.state.wallet.net, 0)
     assert.equal(view.state.invoices.length, 0)
     assert.equal(view.state.payments.length, 0)

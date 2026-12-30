@@ -12,15 +12,15 @@ This release candidate defaults to test payments. Installing the APK does not ch
 
 ## Prepare the server
 
-1. Back up the pilot database and keep its URL private. Record the current deployment commit. In test mode, deploy the extracted project at the root of the repository connected to Render. Keep Node 24, the original mail, admin and Firebase settings and the existing build and start commands. Run the regression tests against disposable databases. Keep all test customers and balances in the pilot database.
+1. Back up the pilot database and keep its URL private. Record the current deployment commit. In test mode, deploy the extracted project at the root of the repository connected to Render. Keep Node 24, the original mail, admin and Firebase settings and the existing build and start commands. Run the regression tests against disposable databases. Keep all test invoices, transactions and balances in the pilot database.
 2. Confirm activation and eligibility for subaccounts in the [Paystack dashboard](https://dashboard.paystack.com/). Verify the bank account and owner of the first participating business, then create its live subaccount with a zero default platform percentage. The server overrides this per checkout using transaction_charge in kobo. Record the unique ACCT code privately. Confirm that Paystack reports the subaccount as verified and active.
-3. Prepare a separate, empty production PostgreSQL database. This is a clean start. Existing pilot logins, businesses and records stay in the test database. There is no automatic migration. If those users need their existing records, plan a reviewed migration before changing the public service. Never edit the payment_environment table to bypass the mode check.
+3. Prepare a separate, empty production PostgreSQL database and follow the [selective import guide](docs/production-import.md) to retain existing accounts, clients and service records. Never edit the payment_environment table to bypass the mode check.
 4. Schedule the cutover. Keep the original Render hostname if using this APK with Android notifications. Open the service's Environment settings. Apply the production settings below together, with checkout paused. Keep all required mail and admin settings from the README. Use one deployment for the database and mode changes. Starting in test mode on the new database would pin it to test.
 
 | Setting | Initial live staging value |
 | --- | --- |
 | NODE_ENV | production |
-| DATABASE_URL | The new PostgreSQL connection string |
+| DATABASE_URL | Production URL, or the existing URL plus LIVE_DATABASE_NAME as described in the import guide |
 | PAYMENT_MODE | live |
 | PAYSTACK_LIVE_KEY | The live secret entered directly into Render |
 | PAYSTACK_DESTINATIONS | {} |
@@ -28,7 +28,7 @@ This release candidate defaults to test payments. Installing the APK does not ch
 | LOCAL_MAIL | Remove this setting |
 | PAYSTACK_TEST_KEY | Remove it from the production service |
 
-5. Open the updated web portal, confirm v0.5.1 and register the first business with a verified email. Under More → SynthaxLab admin, verify the admin session and open that business. Match its Business ID and owner against the approved beneficiary. Use the actual ID and subaccount code in the server-only PAYSTACK_DESTINATIONS setting. Each pair must be unique. The following is an illustrative placeholder.
+5. Open the updated web portal, confirm v0.5.1 and sign in with the existing owner account. Complete email verification if needed. Under More → SynthaxLab admin, verify the admin session and open that business. Match its Business ID and owner against the approved beneficiary. Use the actual ID and subaccount code in the server-only PAYSTACK_DESTINATIONS setting. Each pair must be unique. The following is an illustrative placeholder.
 
 ```json
 {"10101010-1010-4010-8010-101010101010":"ACCT_example"}

@@ -1,8 +1,9 @@
+import { activeDatabase } from './target.js'
 // Operator-only offline settlement recording. This tool never initiates transfers.
 import { openStore, id } from './store.js'
 import { review, check, money } from '../shared/model.js'
 process.umask(0o077)
-const store = await openStore(process.env.DB_FILE || 'servicehub.sqlite', process.env.DATABASE_URL)
+const store = await openStore(process.env.DB_FILE || 'servicehub.sqlite', activeDatabase())
 const [bid, rid, status, reference] = process.argv.slice(2)
 try {
   if (!bid) {
